@@ -1472,7 +1472,8 @@ impl Karcode {
             .iter_mut()
             .find(|t| t.id == self.active_terminal)
         {
-            t.send_text(&format!("{cmd}\n"));
+            t.send_text(&cmd);
+            t.write(b"\r");
         }
         self.set_message(format!("実行: {cmd}"));
     }
