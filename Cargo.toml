@@ -1,0 +1,19 @@
+[package]
+name = "karcode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "A light, native code editor inspired by VS Code, built with Rust and kargui"
+repository = "https://github.com/dikmri/karcode"
+readme = "README.md"
+keywords = ["editor", "gui", "kargui", "ide", "vscode"]
+categories = ["gui", "development-tools"]
+
+[dependencies]
+kargui = { git = "https://github.com/dikmri/kargui", rev = "54ecdf1cb416f01b8f96795187cae9eb65b8bffa" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
