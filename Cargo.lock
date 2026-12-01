@@ -821,7 +821,7 @@ dependencies = [
 [[package]]
 name = "kargui"
 version = "0.6.0"
-source = "git+https://github.com/dikmri/kargui.git?rev=718f9dddebddac345e8921b72e86a498f3e264d9#718f9dddebddac345e8921b72e86a498f3e264d9"
+source = "git+https://github.com/dikmri/kargui.git?rev=30a27c663d51b485a6a60cbb56da38ec74554790#30a27c663d51b485a6a60cbb56da38ec74554790"
 dependencies = [
  "accesskit",
  "accesskit_macos",

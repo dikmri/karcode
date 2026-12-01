@@ -74,7 +74,7 @@ cargo test
 | `src/terminal.rs` | PTY の起動、出力の読み取り、ANSI 色と画面の解釈 |
 | `demo/` | 動作確認用の小さなサンプルプロジェクト |
 
-kargui は Git のリビジョン `718f9dd`（`karcode-theme` ブランチ）に固定しています。画面は kargui のウィジェットだけで組み立て、OS との境目は kargui に任せています。
+kargui は Git のリビジョン `30a27c6`（`karcode-theme` ブランチ）に固定しています。画面は kargui のウィジェットだけで組み立て、OS との境目は kargui に任せています。
 
 ## ここまでで、ここから
 

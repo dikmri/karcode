@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kargui::ui::Handle;
 use kargui::{
@@ -2698,7 +2698,13 @@ fn terminal_view(ui: &mut Ui, t: &mut Terminal, dark: bool, panel_height: f32) {
     let grid_h = t.rows as f32 * CELL_H;
     let bg = if dark { D_BG } else { L_BG };
     let (cursor_row, cursor_col) = t.cursor();
-    let cursor_visible = !t.screen().hide_cursor();
+    let cursor_hidden = t.screen().hide_cursor();
+    let blink = if t.focused && !cursor_hidden {
+        terminal_blink(ui, t.blink_epoch)
+    } else {
+        false
+    };
+    let cursor_visible = !cursor_hidden && t.focused && blink;
     let caret = Rect::new(
         cursor_col as f32 * CELL_W,
         cursor_row as f32 * CELL_H,
@@ -2738,7 +2744,7 @@ fn terminal_view(ui: &mut Ui, t: &mut Terminal, dark: bool, panel_height: f32) {
             .height(Size::Fill(1.0))
             .label("ターミナル画面")
             .cursor(Cursor::Text)
-            .ime(cursor_visible.then_some(caret));
+            .ime((!cursor_hidden).then_some(caret));
         view_size = view.size();
         for e in view.events() {
             match e {
@@ -2759,6 +2765,8 @@ fn terminal_view(ui: &mut Ui, t: &mut Terminal, dark: bool, panel_height: f32) {
                 SurfaceEvent::Wheel { dy, .. } => {
                     new_scroll = Some((-(dy / CELL_H)) as i32);
                 }
+                SurfaceEvent::FocusIn => t.focused = true,
+                SurfaceEvent::FocusOut => t.focused = false,
                 SurfaceEvent::PointerDown { .. } => {}
                 _ => {}
             }
@@ -2896,6 +2904,19 @@ fn ctrl_byte(key: Key) -> Option<u8> {
         Key::Minus => 0x1f,
         _ => return None,
     })
+}
+
+fn terminal_blink(ui: &mut Ui, epoch: Instant) -> bool {
+    const HALF: u128 = 530;
+    let ms = ui.now().duration_since(epoch).as_millis();
+    let phase = ms % (HALF * 2);
+    let wait = if phase < HALF {
+        HALF - phase
+    } else {
+        HALF * 2 - phase
+    };
+    ui.request_frame_after(Duration::from_millis(wait as u64));
+    phase < HALF
 }
 
 fn terminal_background(
@@ -3617,6 +3638,25 @@ mod tests {
         assert!(h.find("変更を保存しますか？").is_some());
         h.click("保存しない");
         assert!(h.app().active_doc().is_none());
+    }
+
+    #[test]
+    fn the_editor_caret_blinks() {
+        let mut h = app("blink");
+        h.click("src");
+        h.click("main.rs");
+        h.click("エディター");
+        let first = h.render();
+        h.wait(std::time::Duration::from_millis(600));
+        let second = h.render();
+        let changed = first
+            .pixels
+            .iter()
+            .zip(&second.pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 0, "caret did not blink");
+        assert!(changed < 1000, "too much changed: {changed}");
     }
 
     #[test]

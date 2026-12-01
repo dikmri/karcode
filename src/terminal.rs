@@ -5,6 +5,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
+use std::time::Instant;
 
 use kargui::{Surface, Waker};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -18,6 +19,10 @@ pub struct Terminal {
     pub surface: Surface,
     pub rows: u16,
     pub cols: u16,
+    /// Whether the surface had the keyboard focus in the last frame.
+    pub focused: bool,
+    /// The moment the cursor's blink cycle started.
+    pub blink_epoch: Instant,
     /// The last size the view had, in logical pixels.
     pub view_size: Option<(f32, f32)>,
     parser: Parser,
@@ -40,6 +45,8 @@ impl Terminal {
             surface: Surface::new(),
             rows,
             cols,
+            focused: false,
+            blink_epoch: Instant::now(),
             view_size: None,
             parser: Parser::new(
                 NonZeroU16::new(rows).unwrap(),

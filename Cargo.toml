@@ -11,7 +11,7 @@ keywords = ["editor", "gui", "kargui", "ide", "vscode"]
 categories = ["gui", "development-tools"]
 
 [dependencies]
-kargui = { git = "https://github.com/dikmri/kargui.git", rev = "718f9dddebddac345e8921b72e86a498f3e264d9" }
+kargui = { git = "https://github.com/dikmri/kargui.git", rev = "30a27c663d51b485a6a60cbb56da38ec74554790" }
 portable-pty = "0.9.0"
 vt100 = "0.18.1"
 
