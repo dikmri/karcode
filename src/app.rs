@@ -1,36 +1,48 @@
 //! karcode: a light code editor with the shape of VS Code, built only with kargui.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use kargui::ui::{Handle, TreeBuilder};
-use kargui::{App, Color, FileDialog, Font, Frame, Icon, Key, Mods, Rect, Size, Ui, Waker, rgb};
+use kargui::ui::Handle;
+use kargui::{
+    App, Color, Cursor, FileDialog, Font, Frame, Icon, Key, Mods, Rect, Size, SurfaceEvent, Theme,
+    Ui, Waker, rgb,
+};
 
 use crate::syntax::{self, Language};
-use crate::terminal::{Line as TermLine, Terminal};
+use crate::terminal::Terminal;
 
-// The default dark chrome (VS Code Dark+).
-const D_BG: Color = rgb(0x1e1e1e);
-const D_SIDEBAR: Color = rgb(0x252526);
-const D_ACTIVITY: Color = rgb(0x333333);
-const D_TITLE: Color = rgb(0x3c3c3c);
-const D_STATUS: Color = rgb(0x007acc);
+// VS Code Dark Modern (the default dark theme).
+const D_BG: Color = rgb(0x1f1f1f);
+const D_SIDEBAR: Color = rgb(0x181818);
+const D_ACTIVITY: Color = rgb(0x181818);
+const D_TITLE: Color = rgb(0x181818);
+const D_STATUS: Color = rgb(0x181818);
+const D_BORDER: Color = rgb(0x2b2b2b);
+const D_MUTED: Color = rgb(0x9d9d9d);
+const D_TEXT: Color = rgb(0xcccccc);
+const D_ACCENT: Color = rgb(0x0078d4);
 
-// Light chrome (VS Code Light+).
+// VS Code Light Modern (the default light theme).
 const L_BG: Color = rgb(0xffffff);
-const L_SIDEBAR: Color = rgb(0xf3f3f3);
-const L_ACTIVITY: Color = rgb(0x2c2c2c);
-const L_TITLE: Color = rgb(0xdddddd);
-const L_STATUS: Color = rgb(0x007acc);
+const L_SIDEBAR: Color = rgb(0xf8f8f8);
+const L_ACTIVITY: Color = rgb(0xf8f8f8);
+const L_TITLE: Color = rgb(0xf8f8f8);
+const L_STATUS: Color = rgb(0xf8f8f8);
+const L_BORDER: Color = rgb(0xe5e5e5);
+const L_MUTED: Color = rgb(0x616161);
+const L_TEXT: Color = rgb(0x3b3b3b);
+const L_ACCENT: Color = rgb(0x005fb8);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Explorer,
     Search,
     SourceControl,
+    Run,
     Extensions,
 }
 
@@ -138,6 +150,14 @@ struct TreeEntry {
     is_dir: bool,
 }
 
+#[derive(Clone, Debug)]
+struct FlatEntry {
+    path: PathBuf,
+    name: String,
+    depth: usize,
+    is_dir: bool,
+}
+
 struct Doc {
     id: u64,
     path: Option<PathBuf>,
@@ -201,6 +221,7 @@ pub struct Karcode {
 
     tree_selected: Option<PathBuf>,
     tree_dirs: HashMap<PathBuf, Vec<TreeEntry>>,
+    tree_expanded: HashSet<PathBuf>,
     tree_refresh: bool,
 
     terminals: Vec<Terminal>,
@@ -279,12 +300,13 @@ impl Karcode {
             recent: Vec::new(),
             view: View::Explorer,
             sidebar_open: true,
-            sidebar_width: 280.0,
+            sidebar_width: 300.0,
             panel_open: false,
-            panel_height: 200.0,
+            panel_height: 260.0,
             panel_tab: PanelTab::Terminal,
             tree_selected: None,
             tree_dirs: HashMap::new(),
+            tree_expanded: HashSet::new(),
             tree_refresh: true,
             terminals: Vec::new(),
             active_terminal: 0,
@@ -336,7 +358,6 @@ impl Karcode {
             ready: false,
             waker: None,
         };
-        app.ensure_terminal();
         app.refresh_git();
         app.log(format!("karcode を起動しました — {}", app.root.display()));
         if let Some(file) = initial {
@@ -384,10 +405,13 @@ impl Karcode {
     }
 
     fn ensure_terminal(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
         if self.terminals.is_empty() {
             let id = self.next_terminal;
             self.next_terminal += 1;
-            let t = Terminal::new(id, "bash", self.root.clone());
+            let t = Terminal::new(id, "bash", self.root.clone(), waker);
             self.terminals.push(t);
             self.active_terminal = id;
         }
@@ -933,6 +957,7 @@ impl Karcode {
         self.root = canonical(&path);
         self.tree_selected = None;
         self.tree_dirs.clear();
+        self.tree_expanded.clear();
         self.tree_refresh = true;
         self.quick_files.clear();
         self.search_results.clear();
@@ -1090,6 +1115,57 @@ impl Karcode {
         }
     }
 
+    fn read_tree_dir(&mut self, dir: &Path) -> Vec<TreeEntry> {
+        if let Some(v) = self.tree_dirs.get(dir) {
+            return v.clone();
+        }
+        let mut out = Vec::new();
+        if let Ok(it) = std::fs::read_dir(dir) {
+            for e in it.flatten() {
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name == ".git" {
+                    continue;
+                }
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                out.push(TreeEntry { path, name, is_dir });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        out.truncate(1000);
+        self.tree_dirs.insert(dir.to_path_buf(), out.clone());
+        out
+    }
+
+    fn visible_tree_entries(&mut self) -> Vec<FlatEntry> {
+        let root = self.root.clone();
+        let mut out = Vec::new();
+        self.collect_tree(&root, 0, &mut out);
+        out
+    }
+
+    fn collect_tree(&mut self, dir: &Path, depth: usize, out: &mut Vec<FlatEntry>) {
+        if depth > 24 {
+            return;
+        }
+        for e in self.read_tree_dir(dir) {
+            let path = e.path.clone();
+            out.push(FlatEntry {
+                path: path.clone(),
+                name: e.name,
+                depth,
+                is_dir: e.is_dir,
+            });
+            if e.is_dir && self.tree_expanded.contains(&path) {
+                self.collect_tree(&path, depth + 1, out);
+            }
+        }
+    }
+
     fn left_pane(&mut self, ui: &mut Ui) {
         ui.set_padding(0.0, 0.0);
         ui.set_gap(0.0);
@@ -1106,8 +1182,8 @@ impl Karcode {
     fn activity_bar(&mut self, ui: &mut Ui) {
         let dark = self.dark();
         let bg = if dark { D_ACTIVITY } else { L_ACTIVITY };
-        let icon_color = if dark { rgb(0x858585) } else { rgb(0x6e7681) };
-        let active_color = if dark { rgb(0xffffff) } else { rgb(0xffffff) };
+        let icon_color = if dark { rgb(0x868686) } else { rgb(0x616161) };
+        let active_color = if dark { rgb(0xd7d7d7) } else { rgb(0x1f1f1f) };
         painted(ui, bg, |ui| {
             ui.set_padding(0.0, 0.0);
             ui.set_gap(0.0);
@@ -1118,6 +1194,7 @@ impl Karcode {
                     (View::Explorer, "エクスプローラー", ActivityIcon::Explorer),
                     (View::Search, "検索", ActivityIcon::Search),
                     (View::SourceControl, "ソース管理", ActivityIcon::Git),
+                    (View::Run, "実行とデバッグ", ActivityIcon::Run),
                     (View::Extensions, "拡張機能", ActivityIcon::Extensions),
                 ];
                 for (view, name, icon) in items {
@@ -1129,17 +1206,6 @@ impl Karcode {
                     }
                 }
                 ui.fill();
-                if activity_item(
-                    ui,
-                    "実行とデバッグ",
-                    ActivityIcon::Run,
-                    self.panel_open && self.panel_tab == PanelTab::Debug,
-                    icon_color,
-                    active_color,
-                ) {
-                    self.panel_open = true;
-                    self.panel_tab = PanelTab::Debug;
-                }
                 if activity_item(
                     ui,
                     "設定",
@@ -1176,6 +1242,7 @@ impl Karcode {
                 View::Explorer => self.explorer(ui),
                 View::Search => self.search_panel(ui),
                 View::SourceControl => self.source_control(ui),
+                View::Run => self.run_panel(ui),
                 View::Extensions => self.extensions(ui),
             })
             .width(Size::Fill(1.0))
@@ -1234,18 +1301,33 @@ impl Karcode {
             self.tree_dirs.clear();
             self.tree_refresh = false;
         }
-        let root = self.root.clone();
-        let dirs = &mut self.tree_dirs;
-        let selected = &mut self.tree_selected;
-        let tree = ui
-            .tree(selected, |t| build_tree(t, dirs, &root, 0))
-            .label("ファイルツリー")
-            .grow();
-        if tree.changed() {
-            if let Some(path) = self.tree_selected.clone() {
-                if path.is_file() {
-                    self.open_path(path, true);
+        let entries = self.visible_tree_entries();
+        let dark = self.dark();
+        let selected = self.tree_selected.clone();
+        let expanded = self.tree_expanded.clone();
+        let mut clicked = None;
+        ui.column(|ui| {
+            ui.list(entries.len(), 22.0).grow().show_keyed(
+                |i| entries[i].path.clone(),
+                |ui, i| {
+                    let e = &entries[i];
+                    let is_selected = selected.as_deref() == Some(e.path.as_path());
+                    if tree_row(ui, e, is_selected, expanded.contains(&e.path), dark) {
+                        clicked = Some((e.path.clone(), e.is_dir));
+                    }
+                },
+            );
+        })
+        .label("ファイルツリー")
+        .grow();
+        if let Some((path, is_dir)) = clicked {
+            self.tree_selected = Some(path.clone());
+            if is_dir {
+                if !self.tree_expanded.remove(&path) {
+                    self.tree_expanded.insert(path);
                 }
+            } else {
+                self.open_path(path, true);
             }
         }
         if self.docs.is_empty() {
@@ -1354,6 +1436,85 @@ impl Karcode {
         }
     }
 
+    fn run_active(&mut self) {
+        let Some(doc) = self.active_doc() else {
+            self.set_message("実行するファイルがありません。");
+            return;
+        };
+        let Some(path) = doc.path.clone() else {
+            self.set_message("先にファイルを保存してください。");
+            return;
+        };
+        let language = doc.language;
+        let file = sh_quote(&path.display().to_string());
+        let cmd = match language {
+            syntax::Language::Rust => {
+                if self.root.join("Cargo.toml").is_file() {
+                    "cargo run".to_string()
+                } else {
+                    format!("rustc {file} -o /tmp/karcode-run && /tmp/karcode-run")
+                }
+            }
+            syntax::Language::Python => format!("python3 {file}"),
+            syntax::Language::JavaScript => format!("node {file}"),
+            syntax::Language::Shell => format!("bash {file}"),
+            syntax::Language::Go => format!("go run {file}"),
+            _ => format!("cat {file}"),
+        };
+        self.ensure_terminal();
+        self.panel_open = true;
+        self.panel_tab = PanelTab::Terminal;
+        if !self.terminals.iter().any(|t| t.id == self.active_terminal) {
+            self.active_terminal = self.terminals.first().map_or(0, |t| t.id);
+        }
+        if let Some(t) = self
+            .terminals
+            .iter_mut()
+            .find(|t| t.id == self.active_terminal)
+        {
+            t.send_text(&format!("{cmd}\n"));
+        }
+        self.set_message(format!("実行: {cmd}"));
+    }
+
+    fn run_panel(&mut self, ui: &mut Ui) {
+        self.sidebar_title(ui, "実行とデバッグ");
+        ui.column(|ui| {
+            ui.set_padding(12.0, 10.0);
+            ui.set_gap(8.0);
+            if ui
+                .button("▶ 実行")
+                .primary()
+                .width(Size::Fill(1.0))
+                .clicked()
+            {
+                self.run_active();
+            }
+            if ui
+                .button("ターミナルを開く")
+                .width(Size::Fill(1.0))
+                .clicked()
+            {
+                self.panel_open = true;
+                self.panel_tab = PanelTab::Terminal;
+            }
+            ui.label("デバッグ構成").small().bold();
+            ui.card(|ui| {
+                ui.label("現在のファイル").bold();
+                ui.label("選択中のファイルをターミナルで実行します。")
+                    .weak()
+                    .small();
+            });
+            ui.label("変数").small().bold();
+            ui.label("実行中の変数はまだありません。").weak().small();
+            ui.label("ウォッチ").small().bold();
+            ui.label("式を追加すると、ここに値が出ます。")
+                .weak()
+                .small();
+        })
+        .grow();
+    }
+
     fn extensions(&mut self, ui: &mut Ui) {
         self.sidebar_title(ui, "拡張機能");
         ui.scroll(|ui| {
@@ -1456,6 +1617,7 @@ impl Karcode {
                             ui.column(|ui| {
                                 let mut editor = ui
                                     .code_editor(&mut doc.text)
+                                    .frame(false)
                                     .colors(&doc.colors)
                                     .font(font.clone())
                                     .indent("    ")
@@ -1617,7 +1779,7 @@ impl Karcode {
             })
             .height(Size::Fill(1.0));
         })
-        .height(Size::Fixed(24.0));
+        .height(Size::Fixed(22.0));
     }
 
     fn right_pane(&mut self, ui: &mut Ui) {
@@ -1654,12 +1816,9 @@ impl Karcode {
                         (PanelTab::Debug, "デバッグコンソール"),
                         (PanelTab::Terminal, "ターミナル"),
                     ];
+                    let dark = self.dark();
                     for (tab, name) in tabs {
-                        let mut b = ui.button(name).small();
-                        if self.panel_tab == tab {
-                            b = b.primary();
-                        }
-                        if b.clicked() {
+                        if flat_tab(ui, name, self.panel_tab == tab, dark) {
                             self.panel_tab = tab;
                             if tab == PanelTab::Terminal {
                                 self.ensure_terminal();
@@ -1667,7 +1826,7 @@ impl Karcode {
                         }
                     }
                     ui.fill();
-                    if ui.button("×").small().label("パネルを閉じる").clicked() {
+                    if flat_button(ui, "×", D_MUTED, 22.0, "パネルを閉じる") {
                         self.panel_open = false;
                     }
                 })
@@ -1747,16 +1906,15 @@ impl Karcode {
                 .small()
                 .wrap();
             ui.separator();
-            ui.label("最近のコマンド").small().bold();
-            let mut shown = 0;
-            for t in &self.terminals {
-                for cmd in t.history.iter().rev().take(10) {
-                    ui.label(format!("> {cmd}")).monospace().small();
-                    shown += 1;
+            ui.label("ターミナル").small().bold();
+            if self.terminals.is_empty() {
+                ui.label("まだターミナルを開いていません。").weak().small();
+            } else {
+                for t in &self.terminals {
+                    ui.label(format!("• {} — {}", t.title, t.cwd.display()))
+                        .monospace()
+                        .small();
                 }
-            }
-            if shown == 0 {
-                ui.label("まだコマンドを実行していません。").weak().small();
             }
         })
         .grow();
@@ -1767,39 +1925,38 @@ impl Karcode {
         let mut select = None;
         let mut close = None;
         let mut add = false;
+        let mut stop = None;
         ui.row(|ui| {
             ui.set_padding(10.0, 0.0);
             ui.set_gap(4.0);
+            let dark = self.dark();
             for t in &self.terminals {
-                let mut b = ui.button(t.title.clone()).small();
-                if self.active_terminal == t.id {
-                    b = b.primary();
-                }
-                if b.clicked() {
+                if flat_tab(ui, &t.title, self.active_terminal == t.id, dark) {
                     select = Some(t.id);
                 }
-                if ui
-                    .button("×")
-                    .small()
-                    .label(format!("{} を閉じる", t.title))
-                    .clicked()
-                {
+                if flat_button(ui, "×", D_MUTED, 22.0, &format!("{} を閉じる", t.title)) {
                     close = Some(t.id);
                 }
             }
-            if ui.button("＋").small().label("新しいターミナル").clicked() {
+            if flat_button(ui, "＋", D_MUTED, 24.0, "新しいターミナル") {
                 add = true;
             }
             ui.fill();
             if let Some(t) = self.terminals.iter().find(|t| t.id == self.active_terminal) {
-                if t.is_running() {
-                    ui.spinner().label("実行中");
+                if t.is_running() && flat_button(ui, "■", D_MUTED, 22.0, "ターミナルを停止")
+                {
+                    stop = Some(t.id);
                 }
             }
         })
         .height(Size::Fixed(30.0));
         if let Some(id) = select {
             self.active_terminal = id;
+        }
+        if let Some(id) = stop {
+            if let Some(t) = self.terminals.iter_mut().find(|t| t.id == id) {
+                t.stop();
+            }
         }
         if let Some(id) = close {
             self.terminals.retain(|t| t.id != id);
@@ -1811,14 +1968,18 @@ impl Karcode {
         if add {
             let id = self.next_terminal;
             self.next_terminal += 1;
-            self.terminals.push(Terminal::new(
-                id,
-                format!("bash {}", self.terminals.len() + 1),
-                self.root.clone(),
-            ));
+            if let Some(waker) = self.waker.clone() {
+                self.terminals.push(Terminal::new(
+                    id,
+                    format!("bash {}", self.terminals.len() + 1),
+                    self.root.clone(),
+                    waker,
+                ));
+            }
             self.active_terminal = id;
         }
-        let waker = self.waker.clone();
+        let dark = self.dark();
+        let panel_height = self.panel_height;
         let Some(t) = self
             .terminals
             .iter_mut()
@@ -1826,51 +1987,7 @@ impl Karcode {
         else {
             return;
         };
-        let scroll = t.scroll_to_end || t.scroll_frames > 0;
-        if t.scroll_frames > 0 {
-            t.scroll_frames -= 1;
-        }
-        t.scroll_to_end = false;
-        let list_h = (self.panel_height - 136.0).max(40.0);
-        let mut list = ui.list(t.lines.len(), 20.0).height(Size::Fixed(list_h));
-        if scroll {
-            list = list.scroll_to(f32::MAX);
-        }
-        list.show(|ui, i| terminal_line(ui, &t.lines[i]));
-        ui.row(|ui| {
-            ui.set_padding(10.0, 1.0);
-            ui.set_gap(6.0);
-            ui.label(t.prompt()).monospace().small().weak();
-            let field = ui
-                .text_input(&mut t.input)
-                .monospace()
-                .label("ターミナル入力")
-                .grow();
-            let submitted = field.submitted();
-            if ui.button("↑").small().label("前のコマンド").clicked() {
-                t.history_previous();
-            }
-            if ui.button("↓").small().label("次のコマンド").clicked() {
-                t.history_next();
-            }
-            if t.is_running() {
-                if ui.button("停止").small().clicked() {
-                    t.stop();
-                }
-            } else if ui.button("実行").small().primary().clicked() {
-                let cmd = std::mem::take(&mut t.input);
-                if let Some(w) = &waker {
-                    t.run(cmd, w.clone());
-                }
-            }
-            if submitted {
-                let cmd = std::mem::take(&mut t.input);
-                if let Some(w) = &waker {
-                    t.run(cmd, w.clone());
-                }
-            }
-        })
-        .height(Size::Fixed(30.0));
+        terminal_view(ui, t, dark, panel_height);
     }
 
     fn dialogs(&mut self, ui: &mut Ui) {
@@ -2188,18 +2305,17 @@ impl Karcode {
             if field.submitted() {
                 chosen = filtered.first().map(|(c, _, _)| *c);
             }
-            ui.scroll(|ui| {
-                for (cmd, name, key) in &filtered {
-                    ui.row(|ui| {
-                        if ui.button(*name).small().width(Size::Fill(1.0)).clicked() {
-                            chosen = Some(*cmd);
+            ui.column(|ui| {
+                ui.list(filtered.len(), 24.0)
+                    .height(Size::Fixed(300.0))
+                    .show(|ui, i| {
+                        let (cmd, name, key) = filtered[i];
+                        if command_row(ui, name, key, i == 0, ui.dark()) {
+                            chosen = Some(cmd);
                         }
-                        ui.label(*key).weak().small();
-                    })
-                    .padding(0.0, 0.0);
-                }
+                    });
             })
-            .height(Size::Fixed(300.0));
+            .width(Size::Fixed(560.0));
         });
         self.palette_open = open && chosen.is_none();
         if let Some(cmd) = chosen {
@@ -2241,19 +2357,23 @@ impl Karcode {
             if field.submitted() {
                 chosen = filtered.first().cloned();
             }
-            ui.scroll(|ui| {
-                for path in &filtered {
-                    let rel = path
-                        .strip_prefix(&self.root)
-                        .unwrap_or(path)
-                        .display()
-                        .to_string();
-                    if ui.button(rel).small().width(Size::Fill(1.0)).clicked() {
-                        chosen = Some(path.clone());
-                    }
-                }
+            let root = self.root.clone();
+            ui.column(|ui| {
+                ui.list(filtered.len(), 24.0)
+                    .height(Size::Fixed(300.0))
+                    .show(|ui, i| {
+                        let path = &filtered[i];
+                        let rel = path
+                            .strip_prefix(&root)
+                            .unwrap_or(path)
+                            .display()
+                            .to_string();
+                        if command_row(ui, &rel, "", i == 0, ui.dark()) {
+                            chosen = Some(path.clone());
+                        }
+                    });
             })
-            .height(Size::Fixed(300.0));
+            .width(Size::Fixed(560.0));
         });
         self.quick_open = open && chosen.is_none();
         if let Some(path) = chosen {
@@ -2402,11 +2522,13 @@ impl Karcode {
 impl App for Karcode {
     fn view(&mut self, ui: &mut Ui) {
         ui.set_dark(self.dark());
+        ui.set_theme(vscode_theme(self.dark()));
         ui.set_padding(0.0, 0.0);
         ui.set_gap(0.0);
         if self.waker.is_none() {
             self.waker = Some(ui.waker());
         }
+        self.ensure_terminal();
         self.poll_terminals(ui);
         self.handle_file_answers(ui);
         self.set_window_title(ui);
@@ -2486,6 +2608,46 @@ const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::Quit, "終了", "Ctrl+Q"),
 ];
 
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn vscode_theme(dark: bool) -> Theme {
+    let mut t = if dark { Theme::dark() } else { Theme::light() };
+    if dark {
+        t.background = D_BG;
+        t.text = D_TEXT;
+        t.weak_text = D_MUTED;
+        t.done_text = rgb(0x6e7681);
+        t.border = D_BORDER;
+        t.separator = D_BORDER;
+        t.accent = D_ACCENT;
+        t.on_accent = rgb(0xffffff);
+        t.button = D_SIDEBAR;
+        t.button_hover = rgb(0x2b2b2b);
+        t.button_pressed = rgb(0x2b2b2b);
+        t.field = D_BG;
+        t.selection = rgb(0x264f78);
+        t.selected = rgb(0x04395e);
+    } else {
+        t.background = L_BG;
+        t.text = L_TEXT;
+        t.weak_text = L_MUTED;
+        t.done_text = rgb(0xa0a0a0);
+        t.border = L_BORDER;
+        t.separator = L_BORDER;
+        t.accent = L_ACCENT;
+        t.on_accent = rgb(0xffffff);
+        t.button = L_SIDEBAR;
+        t.button_hover = rgb(0xe8e8e8);
+        t.button_pressed = rgb(0xe8e8e8);
+        t.field = L_BG;
+        t.selection = rgb(0xadd6ff);
+        t.selected = rgb(0xe8e8e8);
+    }
+    t
+}
+
 fn painted<'a>(ui: &'a mut Ui, color: Color, f: impl FnOnce(&mut Ui)) -> Handle<'a> {
     ui.stack(|ui| {
         ui.canvas(1.0, 1.0, |d| {
@@ -2523,30 +2685,381 @@ fn breadcrumbs(ui: &mut Ui, root: &Path, path: Option<&Path>, title: &str) {
     .height(Size::Fixed(26.0));
 }
 
-fn terminal_line(ui: &mut Ui, line: &TermLine) {
-    if line.text.is_empty() {
-        ui.label(" ").monospace();
-        return;
+const CELL_W: f32 = 8.0;
+const CELL_H: f32 = 18.0;
+
+fn terminal_view(ui: &mut Ui, t: &mut Terminal, dark: bool, panel_height: f32) {
+    let (w, h) = t
+        .view_size
+        .unwrap_or((900.0, (panel_height - 76.0).max(80.0)));
+    t.fit(w, h, CELL_W, CELL_H);
+    let grid_w = t.cols as f32 * CELL_W;
+    let grid_h = t.rows as f32 * CELL_H;
+    let bg = if dark { D_BG } else { L_BG };
+    let (cursor_row, cursor_col) = t.cursor();
+    let cursor_visible = !t.screen().hide_cursor();
+    let caret = Rect::new(
+        cursor_col as f32 * CELL_W,
+        cursor_row as f32 * CELL_H,
+        CELL_W,
+        CELL_H,
+    );
+    let clipboard = ui.clipboard_text();
+    let mut view_size = None;
+    let mut new_scroll = None;
+    let mut write: Vec<u8> = Vec::new();
+    let mut pasted = None;
+    ui.stack(|ui| {
+        ui.canvas(1.0, 1.0, |d| {
+            d.rect(Rect::new(0.0, 0.0, 10_000.0, 10_000.0), bg)
+        })
+        .width(Size::Fill(1.0))
+        .height(Size::Fill(1.0))
+        .label("ターミナルの背景");
+        ui.canvas(grid_w, grid_h, |d| {
+            terminal_background(d, t.screen(), dark, cursor_row, cursor_col, cursor_visible)
+        })
+        .width(Size::Fixed(grid_w))
+        .height(Size::Fixed(grid_h))
+        .label("ターミナルの色");
+        ui.column(|ui| {
+            for row in 0..t.rows {
+                ui.row(|ui| terminal_row(ui, t.screen(), row, dark))
+                    .width(Size::Fixed(grid_w))
+                    .height(Size::Fixed(CELL_H));
+            }
+        })
+        .width(Size::Fixed(grid_w))
+        .height(Size::Fixed(grid_h));
+        let view = ui
+            .surface(&t.surface)
+            .width(Size::Fill(1.0))
+            .height(Size::Fill(1.0))
+            .label("ターミナル画面")
+            .cursor(Cursor::Text)
+            .ime(cursor_visible.then_some(caret));
+        view_size = view.size();
+        for e in view.events() {
+            match e {
+                SurfaceEvent::KeyDown {
+                    key, text, mods, ..
+                } => {
+                    if *mods == Mods::CTRL && *key == Some(Key::V) {
+                        pasted = clipboard.clone();
+                        continue;
+                    }
+                    if is_app_shortcut(*key, *mods) {
+                        continue;
+                    }
+                    let app_cursor = t.screen().application_cursor();
+                    write.extend(key_bytes(*key, text, *mods, app_cursor));
+                }
+                SurfaceEvent::ImeCommit { text } => write.extend_from_slice(text.as_bytes()),
+                SurfaceEvent::Wheel { dy, .. } => {
+                    new_scroll = Some((-(dy / CELL_H)) as i32);
+                }
+                SurfaceEvent::PointerDown { .. } => {}
+                _ => {}
+            }
+        }
+    })
+    .width(Size::Fill(1.0))
+    .height(Size::Fill(1.0));
+    if let Some((w, h)) = view_size {
+        t.view_size = Some((w, h));
+    }
+    if !write.is_empty() {
+        t.write(&write);
+    }
+    if let Some(text) = pasted {
+        t.send_text(&text);
+    }
+    if let Some(lines) = new_scroll {
+        t.scroll(lines);
+    }
+}
+
+fn is_app_shortcut(key: Option<Key>, mods: Mods) -> bool {
+    if mods.ctrl && !mods.shift && !mods.alt {
+        matches!(
+            key,
+            Some(Key::J)
+                | Some(Key::B)
+                | Some(Key::P)
+                | Some(Key::S)
+                | Some(Key::O)
+                | Some(Key::N)
+                | Some(Key::W)
+                | Some(Key::Q)
+                | Some(Key::F)
+                | Some(Key::G)
+        )
+    } else if mods.ctrl && mods.shift && !mods.alt {
+        matches!(key, Some(Key::P) | Some(Key::S))
+    } else {
+        matches!(key, Some(Key::F5))
+    }
+}
+
+fn key_bytes(key: Option<Key>, text: &str, mods: Mods, app_cursor: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if mods.ctrl && !mods.alt {
+        if let Some(k) = key {
+            if let Some(c) = ctrl_byte(k) {
+                out.push(c);
+                return out;
+            }
+        }
+    }
+    if mods.alt {
+        out.push(0x1b);
+        if let Some(k) = key {
+            if let Some(c) = ctrl_byte(k) {
+                out.push(c);
+                return out;
+            }
+        }
+        if !text.is_empty() {
+            out.extend_from_slice(text.as_bytes());
+            return out;
+        }
+    }
+    match key {
+        Some(Key::Enter) => out.push(b'\r'),
+        Some(Key::Tab) => out.push(b'\t'),
+        Some(Key::Backspace) => out.push(0x7f),
+        Some(Key::Escape) => out.push(0x1b),
+        Some(Key::Up) => out.extend_from_slice(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }),
+        Some(Key::Down) => out.extend_from_slice(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }),
+        Some(Key::Right) => out.extend_from_slice(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }),
+        Some(Key::Left) => out.extend_from_slice(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }),
+        Some(Key::Home) => out.extend_from_slice(b"\x1b[H"),
+        Some(Key::End) => out.extend_from_slice(b"\x1b[F"),
+        Some(Key::PageUp) => out.extend_from_slice(b"\x1b[5~"),
+        Some(Key::PageDown) => out.extend_from_slice(b"\x1b[6~"),
+        Some(Key::Insert) => out.extend_from_slice(b"\x1b[2~"),
+        Some(Key::Delete) => out.extend_from_slice(b"\x1b[3~"),
+        Some(Key::F1) => out.extend_from_slice(b"\x1bOP"),
+        Some(Key::F2) => out.extend_from_slice(b"\x1bOQ"),
+        Some(Key::F3) => out.extend_from_slice(b"\x1bOR"),
+        Some(Key::F4) => out.extend_from_slice(b"\x1bOS"),
+        Some(Key::F5) => out.extend_from_slice(b"\x1b[15~"),
+        Some(Key::F6) => out.extend_from_slice(b"\x1b[17~"),
+        Some(Key::F7) => out.extend_from_slice(b"\x1b[18~"),
+        Some(Key::F8) => out.extend_from_slice(b"\x1b[19~"),
+        Some(Key::F9) => out.extend_from_slice(b"\x1b[20~"),
+        Some(Key::F10) => out.extend_from_slice(b"\x1b[21~"),
+        Some(Key::F11) => out.extend_from_slice(b"\x1b[23~"),
+        Some(Key::F12) => out.extend_from_slice(b"\x1b[24~"),
+        _ => {
+            if !text.is_empty() {
+                out.extend_from_slice(text.as_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn ctrl_byte(key: Key) -> Option<u8> {
+    Some(match key {
+        Key::A => 0x01,
+        Key::B => 0x02,
+        Key::C => 0x03,
+        Key::D => 0x04,
+        Key::E => 0x05,
+        Key::F => 0x06,
+        Key::G => 0x07,
+        Key::H => 0x08,
+        Key::I => 0x09,
+        Key::J => 0x0a,
+        Key::K => 0x0b,
+        Key::L => 0x0c,
+        Key::M => 0x0d,
+        Key::N => 0x0e,
+        Key::O => 0x0f,
+        Key::P => 0x10,
+        Key::Q => 0x11,
+        Key::R => 0x12,
+        Key::S => 0x13,
+        Key::T => 0x14,
+        Key::U => 0x15,
+        Key::V => 0x16,
+        Key::W => 0x17,
+        Key::X => 0x18,
+        Key::Y => 0x19,
+        Key::Z => 0x1a,
+        Key::Space => 0x00,
+        Key::BracketLeft => 0x1b,
+        Key::BracketRight => 0x1d,
+        Key::Num6 => 0x1e,
+        Key::Minus => 0x1f,
+        _ => return None,
+    })
+}
+
+fn terminal_background(
+    d: &mut kargui::ui::Drawing,
+    screen: &vt100::Screen,
+    dark: bool,
+    cursor_row: u16,
+    cursor_col: u16,
+    cursor_visible: bool,
+) {
+    let bg = if dark { D_BG } else { L_BG };
+    let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
+    d.rect(
+        Rect::new(0.0, 0.0, cols as f32 * CELL_W, rows as f32 * CELL_H),
+        bg,
+    );
+    for row in 0..rows {
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            let mut fill = None;
+            if cell.inverse() {
+                fill = Some(ansi_color(cell.fgcolor(), dark));
+            } else if cell.bgcolor() != vt100::Color::Default {
+                fill = Some(ansi_color(cell.bgcolor(), dark));
+            }
+            if let Some(color) = fill {
+                d.rect(
+                    Rect::new(col as f32 * CELL_W, row as f32 * CELL_H, CELL_W, CELL_H),
+                    color,
+                );
+            }
+        }
+    }
+    if cursor_visible {
+        let mut c = if dark { D_ACCENT } else { L_ACCENT };
+        c[3] = 0.55;
+        d.rect(
+            Rect::new(
+                cursor_col as f32 * CELL_W,
+                cursor_row as f32 * CELL_H,
+                CELL_W,
+                CELL_H,
+            ),
+            c,
+        );
+    }
+}
+
+fn terminal_row(ui: &mut Ui, screen: &vt100::Screen, row: u16, dark: bool) {
+    let cols = screen.size().1.get();
+    let default_fg = if dark { D_TEXT } else { L_TEXT };
+    let default_bg = if dark { D_BG } else { L_BG };
+    let mut runs: Vec<(String, Color, bool, bool)> = Vec::new();
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let mut fg = ansi_color(cell.fgcolor(), dark);
+        let mut bg = ansi_color(cell.bgcolor(), dark);
+        if cell.fgcolor() == vt100::Color::Default {
+            fg = default_fg;
+        }
+        if cell.bgcolor() == vt100::Color::Default {
+            bg = default_bg;
+        }
+        if cell.inverse() {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if cell.dim() {
+            fg = blend(fg, bg, 0.55);
+        }
+        let text = if cell.has_contents() {
+            cell.contents()
+        } else {
+            " "
+        };
+        let bold = cell.bold();
+        let underline = cell.underline();
+        if let Some(last) = runs.last_mut()
+            && last.1 == fg
+            && last.2 == bold
+            && last.3 == underline
+        {
+            last.0.push_str(text);
+        } else {
+            runs.push((text.to_string(), fg, bold, underline));
+        }
     }
     ui.rich_text(|rt| {
-        let mut pos = 0;
-        for (r, color) in &line.spans {
-            if r.start > pos && r.start <= line.text.len() {
-                rt.text(&line.text[pos..r.start]).font(Font::Monospace);
+        for (text, fg, bold, underline) in runs {
+            let mut span = rt.text(text).color(fg).font(Font::Monospace).size(13.0);
+            if bold {
+                span = span.bold();
             }
-            let start = r.start.min(line.text.len());
-            let end = r.end.min(line.text.len());
-            if start < end {
-                rt.text(&line.text[start..end])
-                    .color(*color)
-                    .font(Font::Monospace);
+            if underline {
+                span = span.underline();
             }
-            pos = pos.max(end);
-        }
-        if pos < line.text.len() {
-            rt.text(&line.text[pos..]).font(Font::Monospace);
         }
     });
+}
+
+fn blend(a: Color, b: Color, t: f32) -> Color {
+    [
+        a[0] * (1.0 - t) + b[0] * t,
+        a[1] * (1.0 - t) + b[1] * t,
+        a[2] * (1.0 - t) + b[2] * t,
+        1.0,
+    ]
+}
+
+fn ansi_color(color: vt100::Color, dark: bool) -> Color {
+    match color {
+        vt100::Color::Default => {
+            if dark {
+                D_TEXT
+            } else {
+                L_TEXT
+            }
+        }
+        vt100::Color::Idx(n) => xterm_color(n),
+        vt100::Color::Rgb(r, g, b) => [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0],
+    }
+}
+
+fn xterm_color(n: u8) -> Color {
+    match n {
+        0 => rgb(0x000000),
+        1 => rgb(0xcd3131),
+        2 => rgb(0x0dbc79),
+        3 => rgb(0xe5e510),
+        4 => rgb(0x2472c8),
+        5 => rgb(0xbc3fbc),
+        6 => rgb(0x11a8cd),
+        7 => rgb(0xe5e5e5),
+        8 => rgb(0x666666),
+        9 => rgb(0xf14c4c),
+        10 => rgb(0x23d18b),
+        11 => rgb(0xf5f543),
+        12 => rgb(0x3b8eea),
+        13 => rgb(0xd670d6),
+        14 => rgb(0x29b8db),
+        15 => rgb(0xffffff),
+        16..=231 => {
+            let n = n - 16;
+            let r = (n / 36) % 6;
+            let g = (n / 6) % 6;
+            let b = n % 6;
+            let c = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            [
+                c(r) as f32 / 255.0,
+                c(g) as f32 / 255.0,
+                c(b) as f32 / 255.0,
+                1.0,
+            ]
+        }
+        232..=255 => {
+            let v = 8 + (n - 232) * 10;
+            [v as f32 / 255.0, v as f32 / 255.0, v as f32 / 255.0, 1.0]
+        }
+    }
 }
 
 fn line_col(text: &str, caret: usize) -> (usize, usize) {
@@ -2583,49 +3096,96 @@ fn canonical(path: &Path) -> PathBuf {
     }
 }
 
-fn build_tree(
-    t: &mut TreeBuilder<PathBuf>,
-    dirs: &mut HashMap<PathBuf, Vec<TreeEntry>>,
-    dir: &Path,
-    depth: usize,
-) {
-    if depth > 24 {
-        return;
-    }
-    let entries = match dirs.get(dir) {
-        Some(v) => v.clone(),
-        None => {
-            let mut out = Vec::new();
-            if let Ok(it) = std::fs::read_dir(dir) {
-                for e in it.flatten() {
-                    let path = e.path();
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if name == ".git" {
-                        continue;
-                    }
-                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    out.push(TreeEntry { path, name, is_dir });
-                }
-            }
-            out.sort_by(|a, b| {
-                b.is_dir
-                    .cmp(&a.is_dir)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-            out.truncate(1000);
-            dirs.insert(dir.to_path_buf(), out.clone());
-            out
-        }
+fn command_row(ui: &mut Ui, name: &str, key: &str, selected: bool, dark: bool) -> bool {
+    let bg = if selected {
+        if dark { rgb(0x04395e) } else { rgb(0xe8e8e8) }
+    } else {
+        if dark { D_BG } else { L_BG }
     };
-    for e in entries {
-        if e.is_dir {
-            let path = e.path.clone();
-            t.branch(e.path.clone(), format!("▤ {}", e.name), |t| {
-                build_tree(t, dirs, &path, depth + 1)
-            });
-        } else {
-            t.leaf(e.path, e.name);
+    let text_color = if dark { D_TEXT } else { L_TEXT };
+    let muted = if dark { D_MUTED } else { L_MUTED };
+    let key_x = 560.0 - key.chars().count() as f32 * 7.0 - 10.0;
+    ui.canvas(1.0, 1.0, |d| {
+        d.rect(Rect::new(0.0, 0.0, 10_000.0, 24.0), bg);
+        d.text((8.0, 3.0), name, text_color);
+        if !key.is_empty() {
+            d.text((key_x, 4.0), key, muted);
         }
+    })
+    .width(Size::Fixed(560.0))
+    .height(Size::Fixed(24.0))
+    .label(name)
+    .clicked_at()
+    .is_some()
+}
+
+fn flat_button(ui: &mut Ui, text: &str, color: Color, width: f32, label: &str) -> bool {
+    let text_width = text.chars().count() as f32 * 7.0;
+    let x = ((width - text_width) / 2.0).max(2.0);
+    ui.canvas(width, 24.0, |d| {
+        d.text((x, 3.0), text, color);
+    })
+    .width(Size::Fixed(width))
+    .height(Size::Fixed(24.0))
+    .label(label)
+    .clicked_at()
+    .is_some()
+}
+
+fn tree_row(ui: &mut Ui, e: &FlatEntry, selected: bool, expanded: bool, dark: bool) -> bool {
+    let selected_bg = if dark { rgb(0x04395e) } else { rgb(0xe8e8e8) };
+    let text_color = if dark { D_TEXT } else { L_TEXT };
+    let muted = if dark { D_MUTED } else { L_MUTED };
+    let (icon, icon_color) = file_icon(&e.name, e.is_dir, dark);
+    let chevron = if e.is_dir {
+        if expanded { "▾" } else { "▸" }
+    } else {
+        " "
+    };
+    let indent = 4.0 + e.depth as f32 * 14.0;
+    ui.canvas(1.0, 1.0, |d| {
+        if selected {
+            d.rect(Rect::new(0.0, 0.0, 10_000.0, 22.0), selected_bg);
+        }
+        let mut x = indent;
+        d.text((x, 2.0), chevron, muted);
+        x += 14.0;
+        d.text((x, 2.0), icon, icon_color);
+        x += 18.0;
+        d.text((x, 2.0), &e.name, text_color);
+    })
+    .width(Size::Fill(1.0))
+    .height(Size::Fixed(22.0))
+    .label(&e.name)
+    .clicked_at()
+    .is_some()
+}
+
+fn file_icon(name: &str, is_dir: bool, dark: bool) -> (&'static str, Color) {
+    if is_dir {
+        return ("▣", if dark { rgb(0xdcb67a) } else { rgb(0xa0741f) });
+    }
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => ("◆", rgb(0xdea584)),
+        "js" | "mjs" | "cjs" => ("◆", rgb(0xf1e05a)),
+        "ts" | "tsx" => ("◆", rgb(0x3178c6)),
+        "json" => ("{}", rgb(0xcbcb41)),
+        "md" | "markdown" => ("M", rgb(0x519aba)),
+        "py" => ("◆", rgb(0x3572a5)),
+        "html" | "htm" => ("<>", rgb(0xe34c26)),
+        "css" | "scss" | "less" => ("#", rgb(0x563d7c)),
+        "toml" => ("T", rgb(0x9c4221)),
+        "yaml" | "yml" => ("Y", rgb(0xcb171e)),
+        "sh" | "bash" | "zsh" => ("$", rgb(0x89e051)),
+        "c" | "h" | "cpp" | "cc" | "hpp" => ("C", rgb(0x555555)),
+        "go" => ("◆", rgb(0x00add8)),
+        "java" => ("J", rgb(0xb07219)),
+        "cs" => ("C#", rgb(0x178600)),
+        "php" => ("P", rgb(0x4f5d95)),
+        "rb" => ("R", rgb(0x701516)),
+        "sql" => ("S", rgb(0xdad8d8)),
+        _ => ("◆", if dark { rgb(0x9d9d9d) } else { rgb(0x616161) }),
     }
 }
 
@@ -2767,6 +3327,33 @@ fn open_url(url: &str) {
     let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
 }
 
+fn flat_tab(ui: &mut Ui, text: &str, active: bool, dark: bool) -> bool {
+    let width = text
+        .chars()
+        .map(|c| if c.is_ascii() { 8.0 } else { 14.0 })
+        .sum::<f32>()
+        + 22.0;
+    let fg = if active {
+        if dark { rgb(0xffffff) } else { rgb(0x1f1f1f) }
+    } else if dark {
+        rgb(0x9d9d9d)
+    } else {
+        rgb(0x616161)
+    };
+    let accent = if dark { D_ACCENT } else { L_ACCENT };
+    ui.canvas(width, 30.0, |d| {
+        if active {
+            d.rect(Rect::new(0.0, 28.0, width, 2.0), accent);
+        }
+        d.text((11.0, 6.0), text, fg);
+    })
+    .width(Size::Fixed(width))
+    .height(Size::Fixed(30.0))
+    .label(text)
+    .clicked_at()
+    .is_some()
+}
+
 #[derive(Clone, Copy)]
 enum ActivityIcon {
     Explorer,
@@ -2790,7 +3377,7 @@ fn activity_item(
     let canvas = ui
         .canvas(48.0, 40.0, |d| {
             if active {
-                d.rect(Rect::new(0.0, 6.0, 2.0, 28.0), rgb(0x007acc));
+                d.rect(Rect::new(0.0, 6.0, 2.0, 28.0), rgb(0x0078d4));
             }
             draw_activity(d, icon, c);
         })
@@ -2914,13 +3501,13 @@ mod tests {
             assert!(h.find(name).is_some(), "{name}");
         }
         h.press_with(Key::J, Mods::CTRL);
-        assert!(h.find("ターミナル入力").is_some());
+        assert!(h.find("ターミナル画面").is_some());
     }
 
     #[test]
     fn opening_a_file_from_the_tree_and_highlighting_it() {
         let mut h = app("open");
-        h.click("▤ src").press(Key::Right);
+        h.click("src");
         h.click("main.rs");
         assert_eq!(h.app().active_doc().unwrap().title, "main.rs");
         assert!(!h.app().active_doc().unwrap().colors.is_empty());
@@ -2946,21 +3533,56 @@ mod tests {
     }
 
     #[test]
-    fn terminal_runs_a_command_and_shows_the_output() {
-        let mut h = app("terminal");
-        h.press_with(Key::J, Mods::CTRL);
-        assert!(h.find("ターミナル入力").is_some());
-        h.click("ターミナル入力")
-            .type_text("printf 'from-test\\n'")
-            .press(Key::Enter);
-        for _ in 0..200 {
+    fn run_panel_sends_the_active_file_to_the_terminal() {
+        let mut h = app("run");
+        h.click("src");
+        h.click("main.rs");
+        h.click("実行とデバッグ");
+        h.click("▶ 実行");
+        for _ in 0..300 {
             h.frame();
-            if h.find("from-test").is_some() {
+            if h.app()
+                .terminals
+                .iter()
+                .any(|t| t.screen().contents().contains("rustc"))
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(h.find("from-test").is_some());
+        assert!(
+            h.app()
+                .terminals
+                .iter()
+                .any(|t| t.screen().contents().contains("rustc"))
+        );
+    }
+
+    #[test]
+    fn terminal_runs_a_command_and_shows_the_output() {
+        let mut h = app("terminal");
+        h.press_with(Key::J, Mods::CTRL);
+        assert!(h.find("ターミナル画面").is_some());
+        h.click("ターミナル画面")
+            .type_text("printf 'from-test\\n'")
+            .press(Key::Enter);
+        for _ in 0..300 {
+            h.frame();
+            if h.app()
+                .terminals
+                .iter()
+                .any(|t| t.screen().contents().contains("from-test"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            h.app()
+                .terminals
+                .iter()
+                .any(|t| t.screen().contents().contains("from-test"))
+        );
     }
 
     #[test]
@@ -2995,27 +3617,25 @@ mod tests {
         h.click("保存しない");
         assert!(h.app().active_doc().is_none());
     }
+
     #[test]
     fn screenshot_for_the_readme() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo");
         let mut h = Harness::with_size(Karcode::new(root, None, true), 1280.0, 800.0, 1.0);
         h.click("README.md");
-        h.click("▤ src").press(Key::Right);
+        h.click("src");
         h.click("main.rs");
         h.press_with(Key::J, Mods::CTRL);
-        h.click("ターミナル入力")
+        h.click("ターミナル画面")
             .type_text("printf 'ビルド完了\\n'")
             .press(Key::Enter);
-        for _ in 0..100 {
+        for _ in 0..200 {
             h.frame();
-            if h.find("ビルド完了").is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        for _ in 0..50 {
-            h.frame();
-            if !h.app().terminals.iter().any(|t| t.is_running()) {
+            if h.app()
+                .terminals
+                .iter()
+                .any(|t| t.screen().contents().contains("ビルド完了"))
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
